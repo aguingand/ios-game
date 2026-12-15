@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Preview render test</title>
+<style>
+  :root { color-scheme: light dark; --accent: #ff6b4a; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font: 15px/1.5 -apple-system, system-ui, sans-serif;
+    background: Canvas; color: CanvasText;
+    display: grid; gap: 16px; padding: 16px; max-width: 720px; margin-inline: auto;
+  }
+  h1 { font-size: 20px; margin: 0; }
+  .card { border: 1px solid color-mix(in srgb, CanvasText 15%, transparent); border-radius: 12px; padding: 12px; }
+  .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; margin: 0 0 8px; opacity: .6; }
+  canvas { width: 100%; height: 260px; display: block; border-radius: 8px; background: #111; touch-action: none; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  button { font: inherit; padding: 8px 14px; border-radius: 8px; border: 0; background: var(--accent); color: white; cursor: pointer; }
+  button:active { transform: scale(.96); }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 0; font-size: 13px; }
+  dt { opacity: .6; }
+  .swatch { width: 40px; height: 40px; border-radius: 8px; animation: hue 4s linear infinite; background: var(--accent); }
+  @keyframes hue { to { filter: hue-rotate(360deg); } }
+</style>
+</head>
+<body>
+  <h1>Preview render test</h1>
+
+  <div class="card">
+    <h2>Canvas + pointer input</h2>
+    <canvas id="c"></canvas>
+    <p style="margin:8px 0 0;font-size:13px;opacity:.7">Tap or click to spawn balls. Score: <b id="score">0</b> · FPS: <b id="fps">–</b></p>
+  </div>
+
+  <div class="card">
+    <h2>Controls & CSS</h2>
+    <div class="row">
+      <button id="reset">Reset</button>
+      <button id="beep">Play sound</button>
+      <button id="vibrate">Vibrate</button>
+      <div class="swatch" title="CSS animation"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Environment</h2>
+    <dl id="env"></dl>
+  </div>
+
+<script>
+const c = document.getElementById('c'), ctx = c.getContext('2d');
+let balls = [], score = 0, frames = 0, last = performance.now();
+function resize() {
+  const r = c.getBoundingClientRect(), d = devicePixelRatio || 1;
+  c.width = r.width * d; c.height = r.height * d; ctx.setTransform(d, 0, 0, d, 0, 0);
+}
+addEventListener('resize', resize); resize();
+
+c.addEventListener('pointerdown', e => {
+  const r = c.getBoundingClientRect();
+  balls.push({ x: e.clientX - r.left, y: e.clientY - r.top, vx: (Math.random() - .5) * 6, vy: -4 - Math.random() * 4,
+               r: 8 + Math.random() * 12, h: Math.random() * 360 });
+  document.getElementById('score').textContent = ++score;
+});
+
+function tick(t) {
+  const w = c.clientWidth, h = c.clientHeight;
+  ctx.fillStyle = '#111'; ctx.fillRect(0, 0, w, h);
+  for (const b of balls) {
+    b.vy += .25; b.x += b.vx; b.y += b.vy;
+    if (b.x < b.r || b.x > w - b.r) { b.vx *= -.9; b.x = Math.max(b.r, Math.min(w - b.r, b.x)); }
+    if (b.y > h - b.r) { b.vy *= -.8; b.y = h - b.r; }
+    ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+    ctx.fillStyle = `hsl(${b.h} 80% 60%)`; ctx.fill();
+  }
+  if (!balls.length) {
+    ctx.fillStyle = '#888'; ctx.font = '14px system-ui'; ctx.textAlign = 'center';
+    ctx.fillText('Tap / click here', w / 2, h / 2);
+  }
+  frames++;
+  if (t - last > 1000) { document.getElementById('fps').textContent = frames; frames = 0; last = t; }
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+
+document.getElementById('reset').onclick = () => { balls = []; score = 0; document.getElementById('score').textContent = 0; };
+document.getElementById('beep').onclick = () => {
+  const a = new (window.AudioContext || window.webkitAudioContext)(), o = a.createOscillator(), g = a.createGain();
+  o.frequency.value = 660; g.gain.setValueAtTime(.2, a.currentTime); g.gain.exponentialRampToValueAtTime(.001, a.currentTime + .3);
+  o.connect(g).connect(a.destination); o.start(); o.stop(a.currentTime + .3);
+};
+document.getElementById('vibrate').onclick = () => alert(navigator.vibrate ? (navigator.vibrate(100), 'Vibrated') : 'Vibration API not available');
+
+const env = {
+  'Viewport': `${innerWidth} × ${innerHeight}`,
+  'Pixel ratio': devicePixelRatio,
+  'Color scheme': matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light',
+  'Touch': ('ontouchstart' in window) ? 'yes' : 'no',
+  'In iframe': window.top !== window.self ? 'yes' : 'no',
+  'localStorage': (() => { try { localStorage.setItem('t', '1'); return 'ok'; } catch { return 'blocked'; } })(),
+  'User agent': navigator.userAgent,
+};
+document.getElementById('env').innerHTML = Object.entries(env).map(([k, v]) => `<dt>${k}</dt><dd style="margin:0;word-break:break-all">${v}</dd>`).join('');
+</script>
+</body>
+</html>
