@@ -26,27 +26,44 @@
 <script>
 'use strict';
 
+// Top-down view: x/y is the ground plane, z is the height above it.
+// On screen a point at height z is drawn z pixels higher, and its shadow
+// stays on the ground.
+
 // ---- Config --------------------------------------------------------------
 const TARGET_SHORT_SIDE = 200;   // approx. game pixels on the short screen side
 const BOW_VMIN = 0.20;           // bow size as a fraction of the short side
 const MAX_DRAW = 0.70;           // max pull distance, relative to bow size
 const ARROW_LEN = 0.85;          // arrow length, relative to bow size
-const MIN_SPEED = 0.8;           // launch speed at 0% power, in short-sides per second
-const MAX_SPEED = 4.0;           // launch speed at 100% power
-const GRAVITY = 1.2;             // short-sides per second²
+const MAX_RANGE = 0.85;          // ground distance at full power, in long-sides
+const MAX_FLIGHT_TIME = 0.9;     // seconds in the air at full power
+const LAUNCH_ANGLE = 30 * Math.PI / 180;  // elevation of every shot
+const STUCK_VISIBLE = 0.55;      // part of a landed arrow still above ground
 const MIN_POWER_TO_FIRE = 0.05;
+const TARGET_RADIUS = 0.16;      // relative to the short side
+const TARGET_Y = 0.16;           // target center, relative to screen height
 
 const COLORS = {
   limb: '#c47a2c', limbDark: '#7a4416', grip: '#3d2210',
   string: '#e8e8e8', shaft: '#d9b37a', head: '#c8d0d8', fletch: '#e0403a',
+  shadow: 'rgba(48, 48, 48, 0.55)',
 };
+// Archery face, outer ring to center.
+const RINGS = ['#f2f2f2', '#1a1a1a', '#2f6fd6', '#d63a2f', '#f2c230'];
+
+// Flight model: fixed launch angle and real gravity, tuned from the config so
+// that full power covers MAX_RANGE in MAX_FLIGHT_TIME. Range grows with power².
+const TAN = Math.tan(LAUNCH_ANGLE);
+let maxSpeed = 0, gravity = 0;    // ground speed at full power, z-gravity
 
 // ---- Canvas: low-res buffer scaled up by an integer factor ---------------
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
 let W = 0, H = 0, scale = 1, minDim = 0, bowSize = 0;
+const target = { x: 0, y: 0, r: 0, img: null };
 
 function resize() {
+  const oldW = W, oldH = H;
   const dpr = window.devicePixelRatio || 1;
   const dw = Math.round(window.innerWidth * dpr);
   const dh = Math.round(window.innerHeight * dpr);
@@ -60,15 +77,42 @@ function resize() {
   ctx.imageSmoothingEnabled = false;
   minDim = Math.min(W, H);
   bowSize = Math.round(minDim * BOW_VMIN);
-  if (!bow.placed) { bow.x = W / 2; bow.y = H / 2; }
+
+  maxSpeed = MAX_RANGE * Math.max(W, H) / MAX_FLIGHT_TIME;
+  gravity = 2 * maxSpeed * TAN / MAX_FLIGHT_TIME;
+
+  target.x = Math.floor(W / 2);
+  target.y = Math.floor(H * TARGET_Y + minDim * TARGET_RADIUS * 0.3);
+  target.r = Math.round(minDim * TARGET_RADIUS);
+  target.img = renderTarget(target.r);
+
+  // Keep everything in the same place relative to the screen.
+  if (oldW && oldH) {
+    const sx = W / oldW, sy = H / oldH;
+    for (const a of arrows) { a.x *= sx; a.y *= sy; }
+    bow.x *= sx; bow.y *= sy;
+  } else {
+    bow.x = W / 2; bow.y = H * 0.8;
+  }
+}
+
+function renderTarget(r) {
+  const c = document.createElement('canvas');
+  c.width = c.height = r * 2 + 1;
+  const g = c.getContext('2d');
+  for (let y = -r; y <= r; y++) {
+    for (let x = -r; x <= r; x++) {
+      const d = Math.hypot(x, y) / (r + 0.5);
+      if (d > 1) continue;
+      const ring = Math.min(RINGS.length - 1, Math.floor((1 - d) * RINGS.length));
+      g.fillStyle = RINGS[ring];
+      g.fillRect(x + r, y + r, 1, 1);
+    }
+  }
+  return c;
 }
 
 // ---- Pixel drawing helpers -----------------------------------------------
-function px(x, y, color, size = 1) {
-  ctx.fillStyle = color;
-  ctx.fillRect(Math.round(x), Math.round(y), size, size);
-}
-
 function line(x0, y0, x1, y1, color, size = 1) {   // Bresenham
   x0 = Math.round(x0); y0 = Math.round(y0); x1 = Math.round(x1); y1 = Math.round(y1);
   const dx = Math.abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
@@ -85,9 +129,9 @@ function line(x0, y0, x1, y1, color, size = 1) {   // Bresenham
 }
 
 // ---- State ---------------------------------------------------------------
-const bow = { x: 0, y: 0, ax: 0, ay: -1, placed: false };  // (ax, ay): unit aim vector
+const bow = { x: 0, y: 0, ax: 0, ay: -1 };              // (ax, ay): unit aim vector
 const pull = { active: false, id: null, x: 0, y: 0 };
-const arrows = [];
+const arrows = [];   // { x, y, z: tip, vx, vy, vz, landed, dx, dy: ground heading }
 
 function toGame(e) {
   const r = canvas.getBoundingClientRect();
@@ -116,7 +160,7 @@ function bowGeometry() {
 canvas.addEventListener('pointerdown', e => {
   if (pull.active) return;               // single touch only
   const p = toGame(e);
-  bow.x = p.x; bow.y = p.y; bow.placed = true;
+  bow.x = p.x; bow.y = p.y;
   pull.active = true; pull.id = e.pointerId; pull.x = p.x; pull.y = p.y;
   canvas.setPointerCapture(e.pointerId);
   e.preventDefault();
@@ -133,11 +177,12 @@ function release(e, fire) {
   if (!pull.active || e.pointerId !== pull.id) return;
   const g = bowGeometry();
   if (fire && g.power >= MIN_POWER_TO_FIRE) {
-    const speed = (MIN_SPEED + (MAX_SPEED - MIN_SPEED) * g.power) * minDim;
-    const nx = bow.x - bow.ax * g.draw, ny = bow.y - bow.ay * g.draw;  // nock point
+    const speed = maxSpeed * g.power;                                   // ground speed
     const len = bowSize * ARROW_LEN;
-    arrows.push({ x: nx + bow.ax * len, y: ny + bow.ay * len,           // tip position
-                  vx: bow.ax * speed, vy: bow.ay * speed });
+    const nx = bow.x - bow.ax * g.draw, ny = bow.y - bow.ay * g.draw;  // nock point
+    arrows.push({ x: nx + bow.ax * len, y: ny + bow.ay * len, z: 0,
+                  vx: bow.ax * speed, vy: bow.ay * speed, vz: speed * TAN,
+                  dx: bow.ax, dy: bow.ay, landed: false });
   }
   pull.active = false; pull.id = null;
 }
@@ -154,20 +199,47 @@ window.addEventListener('resize', resize);
 window.addEventListener('orientationchange', () => setTimeout(resize, 100));
 
 // ---- Rendering -----------------------------------------------------------
-function drawArrow(tipX, tipY, dx, dy) {
-  const len = bowSize * ARROW_LEN;
-  const nx = -dy, ny = dx;                       // perpendicular
-  const tailX = tipX - dx * len, tailY = tipY - dy * len;
-  line(tailX, tailY, tipX, tipY, COLORS.shaft);
-  // head
-  line(tipX, tipY, tipX - dx * 3 + nx * 2, tipY - dy * 3 + ny * 2, COLORS.head);
-  line(tipX, tipY, tipX - dx * 3 - nx * 2, tipY - dy * 3 - ny * 2, COLORS.head);
-  // fletching
-  for (let k = 0; k < 3; k++) {
-    const bx = tailX + dx * (k + 1), by = tailY + dy * (k + 1);
+// Draws an arrow from its tail to its tip, both given as ground x/y plus height z.
+// withHead: false when the tip is buried in the ground.
+function drawArrow(tail, tip, withHead = true) {
+  // shadow on the ground
+  line(tail.x, tail.y, tip.x, tip.y, COLORS.shadow);
+
+  const tx = tail.x, ty = tail.y - tail.z, hx = tip.x, hy = tip.y - tip.z;
+  let dx = hx - tx, dy = hy - ty;
+  const l = Math.hypot(dx, dy) || 1;
+  dx /= l; dy /= l;
+  const nx = -dy, ny = dx;
+
+  line(tx, ty, hx, hy, COLORS.shaft);
+  if (withHead) {
+    line(hx, hy, hx - dx * 3 + nx * 2, hy - dy * 3 + ny * 2, COLORS.head);
+    line(hx, hy, hx - dx * 3 - nx * 2, hy - dy * 3 - ny * 2, COLORS.head);
+  }
+  const fl = Math.min(3, Math.floor(l / 4));
+  for (let k = 0; k < fl; k++) {
+    const bx = tx + dx * (k + 1), by = ty + dy * (k + 1);
     line(bx, by, bx - dx * 2 + nx * 2, by - dy * 2 + ny * 2, COLORS.fletch);
     line(bx, by, bx - dx * 2 - nx * 2, by - dy * 2 - ny * 2, COLORS.fletch);
   }
+}
+
+function drawFlyingArrow(a) {
+  const len = bowSize * ARROW_LEN;
+  const s = Math.hypot(a.vx, a.vy, a.vz) || 1;
+  const tip = { x: a.x, y: a.y, z: a.z };
+  const tail = { x: a.x - a.vx / s * len, y: a.y - a.vy / s * len, z: Math.max(0, a.z - a.vz / s * len) };
+  drawArrow(tail, tip, true);
+}
+
+function drawLandedArrow(a) {
+  // Stuck in the ground at the angle it came down: tip buried, tail raised.
+  const vis = bowSize * ARROW_LEN * STUCK_VISIBLE;
+  const tip = { x: a.x, y: a.y, z: 0 };
+  const tail = { x: a.x - a.dx * vis * Math.cos(LAUNCH_ANGLE),
+                 y: a.y - a.dy * vis * Math.cos(LAUNCH_ANGLE),
+                 z: vis * Math.sin(LAUNCH_ANGLE) };
+  drawArrow(tail, tip, false);
 }
 
 function drawBow() {
@@ -179,17 +251,17 @@ function drawBow() {
   });
   const top = limb(-1), bot = limb(1);
 
-  // string
   if (pull.active) {
     const sx = bow.x - ax * g.draw, sy = bow.y - ay * g.draw;
     line(top.x, top.y, sx, sy, COLORS.string);
     line(bot.x, bot.y, sx, sy, COLORS.string);
-    drawArrow(sx + ax * bowSize * ARROW_LEN, sy + ay * bowSize * ARROW_LEN, ax, ay);
+    const len = bowSize * ARROW_LEN;
+    drawArrow({ x: sx, y: sy, z: 0 }, { x: sx + ax * len, y: sy + ay * len, z: 0 });
   } else {
     line(top.x, top.y, bot.x, bot.y, COLORS.string);
   }
 
-  // limbs: 2px dark outline under a 1px light core
+  // limbs: dark edge under a light core
   const N = 16;
   let prev = limb(-1);
   for (let i = 1; i <= N; i++) {
@@ -198,7 +270,6 @@ function drawBow() {
     line(prev.x, prev.y, p.x, p.y, COLORS.limb);
     prev = p;
   }
-  // grip
   line(bow.x - nx * 2, bow.y - ny * 2, bow.x + nx * 2, bow.y + ny * 2, COLORS.grip, 2);
 }
 
@@ -208,22 +279,23 @@ function frame(now) {
   const dt = Math.min(0.05, (now - last) / 1000);
   last = now;
 
-  const g = GRAVITY * minDim;
-  for (let i = arrows.length - 1; i >= 0; i--) {
-    const a = arrows[i];
-    a.vy += g * dt;
+  for (const a of arrows) {
+    if (a.landed) continue;
     a.x += a.vx * dt;
     a.y += a.vy * dt;
-    const m = bowSize * 2;
-    if (a.y > H + m || a.x < -m || a.x > W + m) arrows.splice(i, 1);
+    a.vz -= gravity * dt;
+    a.z += a.vz * dt;
+    if (a.z <= 0) { a.z = 0; a.landed = true; }
   }
 
   ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, W, H);
-  for (const a of arrows) {
-    const s = Math.hypot(a.vx, a.vy) || 1;
-    drawArrow(a.x, a.y, a.vx / s, a.vy / s);
-  }
+  ctx.drawImage(target.img, target.x - target.r, target.y - target.r);
+
+  // landed arrows sorted so the lower ones overlap the higher ones
+  const landed = arrows.filter(a => a.landed).sort((a, b) => a.y - b.y);
+  for (const a of landed) drawLandedArrow(a);
+  for (const a of arrows) if (!a.landed) drawFlyingArrow(a);
   drawBow();
 
   requestAnimationFrame(frame);
